@@ -26,35 +26,53 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 # ====================== API KEY ======================
-api_key = st.secrets.get("GROQ_API_KEY") or os.getenv("GROQ_API_KEY")
+def get_api_key():
+    """Read the Groq key from Streamlit secrets or the environment.
+
+    st.secrets raises when no secrets.toml exists, so guard it — the
+    GROQ_API_KEY env var alone must be enough to run locally.
+    """
+    try:
+        key = st.secrets.get("GROQ_API_KEY")
+    except Exception:
+        key = None
+    return key or os.getenv("GROQ_API_KEY")
+
+
+api_key = get_api_key()
 if not api_key:
     st.error("🚨 GROQ_API_KEY missing! Add it in Streamlit Secrets.")
     st.stop()
+
+# ====================== MODELS ======================
+# Groq retired every model this app used to offer (the Llama 3.3, Llama 3,
+# Mixtral and Gemma 2 ids — shutdowns between Mar 2025 and Aug 2026) —
+# calls to any of them now return model_not_found. Groq's recommended
+# replacements are the GPT-OSS models below.
+MODEL_OPTIONS = {
+    "GPT-OSS 120B (Best)": "openai/gpt-oss-120b",
+    "GPT-OSS 20B (Faster)": "openai/gpt-oss-20b",
+}
+FALLBACK_MODEL = "openai/gpt-oss-20b"
 
 # ====================== SIDEBAR — PRO SETTINGS ======================
 with st.sidebar:
     st.title("⚙️ Expert Controls")
     st.caption("Real-time settings • Groq powered")
-    
-    model_options = {
-        "Llama 3.3 70B (Best)": "llama-3.3-70b-versatile",
-        "Llama 3 70B": "llama3-70b-8192",
-        "Mixtral 8x7B": "mixtral-8x7b-32768",
-        "Gemma2 9B": "gemma2-9b-it"
-    }
-    selected_model = st.selectbox("Model", options=list(model_options.keys()), index=0)
-    model_name = model_options[selected_model]
-    
+
+    selected_model = st.selectbox("Model", options=list(MODEL_OPTIONS.keys()), index=0)
+    model_name = MODEL_OPTIONS[selected_model]
+
     temperature = st.slider("Temperature (Creativity)", 0.0, 1.0, 0.3, 0.05)
     max_tokens = st.slider("Max Output Tokens", 512, 8192, 2048, step=256)
     chunk_size = st.slider("Chunk Size (characters)", 2000, 6000, 3500, step=500)
     chunk_overlap = st.slider("Chunk Overlap", 200, 800, 400, step=100)
-    
+
     st.divider()
     st.markdown("**Advanced Options**")
     use_full_context = st.toggle("Use full document context (slower but better)", value=True)
     auto_analyze = st.toggle("Auto-run metadata + key findings", value=True)
-    
+
     st.caption(f"🔥 Using <b>{selected_model}</b> • {datetime.now().strftime('%H:%M')}", unsafe_allow_html=True)
 
 # Initialize LLM
@@ -71,7 +89,39 @@ def get_llm(_model_name, _temp, _max_tokens):
 
 llm = get_llm(model_name, temperature, max_tokens)
 
+
+def _invoke_llm(prompt):
+    """Invoke the LLM and return the reply text.
+
+    If Groq reports the selected model retired (model_not_found /
+    model_decommissioned), retry once with the fallback model instead of
+    failing — so a future retirement degrades instead of breaking the app.
+    Any other error is re-raised for the caller to handle.
+    """
+    try:
+        return llm.invoke(prompt).content
+    except Exception as e:
+        message = str(e).lower()
+        if ("model_not_found" in message or "model_decommissioned" in message) \
+                and model_name != FALLBACK_MODEL:
+            st.warning(f"⚠️ Model {model_name} is retired — retrying with {FALLBACK_MODEL}.")
+            fallback_llm = get_llm(FALLBACK_MODEL, temperature, max_tokens)
+            return fallback_llm.invoke(prompt).content
+        raise
+
 # ====================== HELPER FUNCTIONS ======================
+MAX_PDF_MB = 10
+
+
+def pdf_too_large(uploaded_file, max_mb=MAX_PDF_MB):
+    """True when the uploaded PDF is over the size limit.
+
+    A huge PDF can exhaust memory while PyPDF2 extracts its text, so
+    reject it up front with a clear message instead of crashing.
+    """
+    return getattr(uploaded_file, "size", 0) > max_mb * 1024 * 1024
+
+
 def clean_text(text):
     text = re.sub(r'[^\x00-\x7F]+', ' ', text)
     text = re.sub(r'\s+', ' ', text).strip()
@@ -92,9 +142,8 @@ Only use the text provided. If something is missing, write "Not found".
 Paper text:
 {text_chunk[:12000]}"""
     try:
-        response = llm.invoke(prompt)
-        return response.content
-    except:
+        return _invoke_llm(prompt)
+    except Exception:
         return "⚠️ Metadata extraction failed."
 
 def generate_structured_analysis(context, task):
@@ -110,35 +159,38 @@ Be concise, professional, and evidence-based.
 Context:
 {context[:28000]}"""
     try:
-        res = llm.invoke(prompt)
-        return res.content
+        return _invoke_llm(prompt)
     except Exception as e:
         return f"Error: {e}"
 
 # ====================== MAIN UI ======================
 st.title("🚀 AI Research Paper Assistant")
-st.markdown("**Expert Edition v2.0** — Llama 3.3 + Advanced RAG + Pro UI")
+st.markdown("**Expert Edition v2.0** — GPT-OSS + Advanced RAG + Pro UI")
 st.caption("Upload any research PDF • Get metadata, summaries, deep analysis & chat instantly")
 
 uploaded_file = st.file_uploader("📤 Upload Research Paper (PDF)", type="pdf", label_visibility="collapsed")
 
 if uploaded_file:
+    if pdf_too_large(uploaded_file):
+        st.error(f"⚠️ PDF too large — max {MAX_PDF_MB} MB. Please upload a smaller file.")
+        st.stop()
+
     # Process PDF only once
     if "processed_file" not in st.session_state or st.session_state.processed_file != uploaded_file.name:
         with st.spinner("🔥 Extracting & chunking full paper..."):
             reader = PdfReader(uploaded_file)
             raw_text = "".join([page.extract_text() or "" for page in reader.pages])
             cleaned_text = clean_text(raw_text)
-            
+
             splitter = RecursiveCharacterTextSplitter(
                 chunk_size=chunk_size,
                 chunk_overlap=chunk_overlap,
                 separators=["\n\n", "\n", ". ", " ", ""]
             )
             chunks = splitter.split_text(cleaned_text)
-            
+
             full_context = "\n\n───\n\n".join(chunks[:12]) if not use_full_context else cleaned_text[:32000]
-            
+
             st.session_state.processed_file = uploaded_file.name
             st.session_state.cleaned_text = cleaned_text
             st.session_state.chunks = chunks
@@ -146,7 +198,7 @@ if uploaded_file:
             st.session_state.num_pages = len(reader.pages)
             st.session_state.metadata = None
             st.session_state.chat_history = []
-            
+
             st.success(f"✅ Processed **{len(chunks)} chunks** • {len(reader.pages)} pages • {len(cleaned_text):,} characters")
 
     # Tabs
@@ -169,10 +221,10 @@ if uploaded_file:
             c4.metric("Characters", f"{len(cleaned):,}")
             st.subheader("🔍 First Page Preview")
             st.text_area("", cleaned[:1500], height=220, disabled=True)
-        
+
         with col2:
             st.subheader("📌 Extract Metadata")
-            if st.button("🔥 Extract Title, Authors, DOI & Keywords", use_container_width=True, type="primary") or st.session_state.metadata is None:
+            if st.button("🔥 Extract Title, Authors, DOI & Keywords", use_container_width=True, type="primary") or (auto_analyze and st.session_state.metadata is None):
                 with st.spinner("Analyzing..."):
                     st.session_state.metadata = extract_metadata(cleaned)
             if st.session_state.metadata:
@@ -181,16 +233,16 @@ if uploaded_file:
     # TAB 2: Summaries
     with tab_summary:
         summary_style = st.selectbox("Choose Summary Style", [
-            "Concise (300 words)", "Detailed Academic", "Executive Summary", 
+            "Concise (300 words)", "Detailed Academic", "Executive Summary",
             "One-Page Abstract Style", "Layman Explanation (for non-experts)"
         ])
         if st.button("🚀 Generate Summary", type="primary", use_container_width=True):
-            with st.spinner("Llama 3.3 thinking..."):
+            with st.spinner("GPT-OSS thinking..."):
                 prompt = f"Write a **{summary_style}** of the research paper. Use professional tone, highlight contribution and results.\n\nContext:\n{context}"
-                result = llm.invoke(prompt)
+                result = _invoke_llm(prompt)
                 st.markdown("### 📄 Generated Summary")
-                st.write(result.content)
-                st.download_button("⬇️ Download as .txt", result.content, f"summary_{uploaded_file.name}.txt")
+                st.write(result)
+                st.download_button("⬇️ Download as .txt", result, f"summary_{uploaded_file.name}.txt")
 
     # TAB 3: Deep Analysis
     with tab_analysis:
@@ -217,12 +269,12 @@ if uploaded_file:
         for msg in st.session_state.chat_history:
             with st.chat_message(msg["role"]):
                 st.markdown(msg["content"])
-        
+
         if prompt := st.chat_input("Example: What was the main research question? How did they collect data?"):
             st.session_state.chat_history.append({"role": "user", "content": prompt})
             with st.chat_message("user"):
                 st.markdown(prompt)
-            
+
             with st.spinner("Thinking..."):
                 qa_prompt = f"""You are an expert researcher. Answer ONLY using the provided paper context.
 If the answer is not in the paper, say "Not mentioned in this paper."
@@ -231,8 +283,7 @@ Paper Context:
 {context[:30000]}
 
 Question: {prompt}"""
-                response = llm.invoke(qa_prompt)
-                answer = response.content
+                answer = _invoke_llm(qa_prompt)
                 st.session_state.chat_history.append({"role": "assistant", "content": answer})
                 with st.chat_message("assistant"):
                     st.markdown(answer)
@@ -247,7 +298,7 @@ Question: {prompt}"""
             "Twitter Thread Style (10 tweets)"
         ])
         length = st.radio("Length", ["Keep similar length", "Make it shorter", "Make it longer"], horizontal=True)
-        
+
         if st.button("✨ Rewrite Full Paper Section", type="primary", use_container_width=True):
             with st.spinner("Rewriting..."):
                 prompt = f"""Rewrite the following research text in **{rewrite_mode}**.
@@ -256,9 +307,9 @@ Length instruction: {length}
 
 Original text:
 {context[:25000]}"""
-                result = llm.invoke(prompt)
-                st.write(result.content)
-                st.download_button("Download Rewritten Version", result.content, "rewritten_paper.md")
+                result = _invoke_llm(prompt)
+                st.write(result)
+                st.download_button("Download Rewritten Version", result, "rewritten_paper.md")
 
     # TAB 6: Export
     with tab_export:
@@ -280,7 +331,7 @@ Original text:
 
 Use the paper below:
 {context[:32000]}"""
-                    report = llm.invoke(report_prompt).content
+                    report = _invoke_llm(report_prompt)
                     st.success("✅ Full report generated!")
                     st.download_button("⬇️ Download Complete Report", report, "FULL_RESEARCH_REPORT.md", type="primary")
 
@@ -297,4 +348,4 @@ else:
     - Pro Sidebar Settings
     """)
 
-st.caption("Made with ❤️ for researchers • Powered by Groq + Llama 3.3 70B")
+st.caption("Made with ❤️ for researchers • Powered by Groq + GPT-OSS")
